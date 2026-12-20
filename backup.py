@@ -11,7 +11,10 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 
-API_URL = "https://api.twitterapi.io/twitter/tweet/advanced_search"
+API_URLS = {
+    "twitterapi": "https://api.twitterapi.io/twitter/tweet/advanced_search",
+    "blipbird": "https://api.blipbird.com/twitter/tweet/advanced_search",
+}
 
 
 # ---------- Time helpers ----------
@@ -120,15 +123,17 @@ def insert_tweet(conn: sqlite3.Connection, tw: Dict[str, Any]) -> bool:
 
 # ---------- API ----------
 
-def request_page(api_key: str, query: str, query_type: str, cursor: str) -> Dict[str, Any]:
+def request_page(api_key: str, query: str, query_type: str, cursor: str, provider: str = "twitterapi") -> Dict[str, Any]:
     headers = {"X-API-Key": api_key}
     params = {"query": query, "queryType": query_type}
     if cursor:
         params["cursor"] = cursor
 
-    resp = requests.get(API_URL, headers=headers, params=params, timeout=60)
+    resp = requests.get(API_URLS[provider], headers=headers, params=params, timeout=60, allow_redirects=False)
+    if 300 <= resp.status_code < 500 and resp.status_code != 429:
+        raise ValueError(f"{provider} search returned HTTP {resp.status_code}")
     if resp.status_code in (429, 500, 502, 503, 504):
-        raise RuntimeError(f"Transient HTTP {resp.status_code}: {resp.text[:200]}")
+        raise RuntimeError(f"Transient HTTP {resp.status_code}")
     resp.raise_for_status()
     return resp.json()
 
@@ -142,6 +147,7 @@ def build_query(username: str, w: Window) -> str:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Backup tweets month-by-month backwards with deduplication.")
+    p.add_argument("--provider", choices=API_URLS, default="twitterapi")
     p.add_argument("--username", default="StateDept", help="Twitter/X username without @ (default: StateDept)")
     p.add_argument(
         "--until-utc",
@@ -156,7 +162,7 @@ def main() -> int:
         "--sleep",
         type=float,
         default=5.0,
-        help="Seconds to sleep between successful pages (default: 5.0; free-tier is 1 req/5s)",
+        help="Seconds to sleep between successful pages (default: 5.0)",
     )
     p.add_argument(
         "--stop-before-utc",
@@ -171,7 +177,13 @@ def main() -> int:
     )
     args = p.parse_args()
 
-    api_key = os.environ.get("TWITTERAPI_IO_KEY") or os.environ.get("X_API_KEY")
+    if args.provider == "blipbird":
+        api_key = os.environ.get("BLIPBIRD_API_KEY", "").strip()
+        if not api_key:
+            print("ERROR: Set BLIPBIRD_API_KEY for --provider blipbird.", file=sys.stderr)
+            return 2
+    else:
+        api_key = os.environ.get("TWITTERAPI_IO_KEY") or os.environ.get("X_API_KEY")
     if not api_key:
         print("ERROR: Set env var TWITTERAPI_IO_KEY (or X_API_KEY) to your twitterapi.io API key.", file=sys.stderr)
         return 2
@@ -181,6 +193,10 @@ def main() -> int:
 
     # Load checkpoint if present
     cp = load_checkpoint(args.checkpoint)
+    # Untagged checkpoints predate provider selection. Never replay a foreign cursor.
+    if cp and cp.get("provider", "twitterapi") != args.provider:
+        print("ERROR: Provider changed. Choose a separate --checkpoint file.", file=sys.stderr)
+        return 2
 
     # Determine starting window + cursor from checkpoint or args
     if cp.get("window_since") and cp.get("window_until"):
@@ -218,13 +234,17 @@ def main() -> int:
             print(f"\n=== Month window [{fmt_utc(w.since)}, {fmt_utc(w.until)}) ===")
             print(f"Query: {query}")
 
+            seen_cursors = {cursor}
             # Page through this window until exhausted
             while True:
                 # Retry loop for transient errors
                 for attempt in range(1, 6):
                     try:
-                        data = request_page(api_key, query, args.query_type, cursor)
+                        data = request_page(api_key, query, args.query_type, cursor, args.provider)
                         break
+                    except ValueError as e:
+                        print(f"ERROR: {e}", file=sys.stderr)
+                        return 1
                     except Exception as e:
                         err_str = str(e)
                         if "429" in err_str or "Too Many Requests" in err_str or "QPS limit" in err_str:
@@ -237,10 +257,21 @@ def main() -> int:
                     print("ERROR: Too many failures fetching pages; exiting.", file=sys.stderr)
                     return 1
 
+                if args.provider == "blipbird" and (
+                    not isinstance(data, dict) or not isinstance(data.get("tweets"), list)
+                    or not isinstance(data.get("has_next_page"), bool)
+                ):
+                    print("ERROR: Unexpected search page. Checkpoint not advanced.", file=sys.stderr)
+                    return 1
                 tweets = data.get("tweets") or []
                 has_next = bool(data.get("has_next_page"))
                 next_cursor = data.get("next_cursor") or ""
 
+                if has_next and (not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors):
+                    print("ERROR: Missing or repeated cursor. Checkpoint not advanced.", file=sys.stderr)
+                    return 1
+                if has_next:
+                    seen_cursors.add(next_cursor)
                 seen = len(tweets)
                 new_count = 0
 
@@ -268,6 +299,7 @@ def main() -> int:
                 save_checkpoint(
                     args.checkpoint,
                     {
+                        "provider": args.provider,
                         "username": args.username,
                         "window_since": fmt_utc(w.since),
                         "window_until": fmt_utc(w.until),
@@ -285,6 +317,7 @@ def main() -> int:
                     save_checkpoint(
                         args.checkpoint,
                         {
+                            "provider": args.provider,
                             "username": args.username,
                             "window_since": fmt_utc(w.since),
                             "window_until": fmt_utc(w.until),
@@ -306,6 +339,7 @@ def main() -> int:
             save_checkpoint(
                 args.checkpoint,
                 {
+                    "provider": args.provider,
                     "username": args.username,
                     "window_since": fmt_utc(w.since),
                     "window_until": fmt_utc(w.until),
